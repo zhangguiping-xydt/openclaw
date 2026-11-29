@@ -2,6 +2,7 @@
 
 import { createComponent, createSignal } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
+import type { UpdateRunServingIdentity } from "../../../src/infra/update-run-history-projection.ts";
 import type { UpdateRunRecord as Run } from "../../../src/infra/update-run-record.ts";
 import { projectUpdateRun } from "../app/update-run-projection.ts";
 import { mountSolid } from "../test-helpers/mount-solid.ts";
@@ -16,11 +17,12 @@ function makeStep(step: string, status: Step["status"] = "completed", detail?: s
 
 const project = (patch: Partial<Run>) => projectUpdateRun(run(patch));
 
-function mount(initial: Partial<Run>) {
+function mount(initial: Partial<Run>, serving?: UpdateRunServingIdentity) {
   const [current, setRecord] = createSignal(run(initial));
   const [connected, setConnected] = createSignal(true);
   const { container } = mountSolid(() =>
     createComponent(UpdateRunView, {
+      serving,
       get run() {
         return current();
       },
@@ -369,4 +371,49 @@ it("preserves early failure phases and renders diagnostic markup as text", () =>
   expect(element.querySelectorAll("[data-oracle]")).toHaveLength(0);
   expect(find("img")).toBeNull();
   expect(find('[data-step="build"]')).toMatchObject({ ariaLabel: "Building OpenClaw: Failed" });
+});
+
+
+it.each([
+  { version: "2026.9.5", buildId: "recorded-build" },
+  { version: "2026.11.3", buildId: "new-build" },
+  { version: "2026.9.5", buildId: "new-build" },
+])("preserves standalone repair reports when serving %j", (serving) => {
+  const { text } = mount(
+    {
+      status: "succeeded",
+      phase: "finished",
+      after: { version: "2026.9.5", buildId: "recorded-build" },
+      verification: {
+        serviceRunning: true,
+        runningVersion: "2026.9.5",
+        runningBuildId: "recorded-build",
+      },
+      steps: [
+        makeStep("repairing"),
+        makeStep("finalize:repaired-run", "completed", "failed-update: build-failed"),
+      ],
+    },
+    serving,
+  );
+  expect(text("h3")).toBe("✅ OpenClaw repair completed for 2026.9.5.");
+  expect(text('[aria-label="Update report"]')).toContain(
+    "Repaired update: failed-update: build-failed",
+  );
+});
+
+it("shows the current Gateway beside a historical successful update", () => {
+  const { text } = mount(
+    {
+      status: "succeeded",
+      phase: "finished",
+      after: { version: "2026.9.5" },
+      verification: { serviceRunning: true, runningVersion: "2026.9.5" },
+      steps: [makeStep("staging"), makeStep("verifying")],
+    },
+    { version: "2026.11.3" },
+  );
+  expect(text("h3")).toBe(
+    "Historical update run (version was 2026.9.5) — Gateway is now serving 2026.11.3.",
+  );
 });
