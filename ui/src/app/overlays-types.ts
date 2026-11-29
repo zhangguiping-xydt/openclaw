@@ -20,6 +20,7 @@ export type ApplicationUpdateOverlaySnapshot = {
   updateAvailable: UpdateAvailable | null;
   updateSchedule: UpdateScheduleState | null;
   heldUpdateCampaignId: string | null;
+  updateInstallKind?: string | null;
   updateRunning: boolean;
   updateStatusRefreshing: boolean;
   updateCampaignStatusHydrated: boolean;

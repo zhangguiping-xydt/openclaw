@@ -60,6 +60,7 @@ export function createApplicationUpdateOverlays(
     updateAvailable: null,
     updateSchedule: null,
     heldUpdateCampaignId: null,
+    updateInstallKind: null,
     updateRunning: false,
     updateStatusRefreshing: false,
     updateCampaignStatusHydrated: true,

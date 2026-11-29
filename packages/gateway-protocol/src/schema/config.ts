@@ -244,6 +244,7 @@ export const UpdateStatusResultSchema = closedObject({
   lastRun: Type.Optional(UpdateRunRecordSchema),
   effectiveChannel: Type.Optional(stringLiteralUnion(["stable", "extended-stable", "beta", "dev"])),
   schedule: Type.Optional(UpdateScheduleStateSchema),
+  installKind: Type.Optional(Type.String()),
 });
 
 /** Empty request payload for deferring the active update campaign. */

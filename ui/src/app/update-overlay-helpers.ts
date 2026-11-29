@@ -84,6 +84,7 @@ type UpdateSentinelStep = {
 };
 
 export type UpdateRestartStatusResponse = {
+  installKind?: string;
   activeRun?: UpdateRunRecord;
   lastRun?: UpdateRunRecord;
   sentinel?: {
@@ -285,6 +286,9 @@ export function projectUpdateStatusResponse(
     recordedUpdateAttempt,
     ...(Object.hasOwn(response, "updateAvailable")
       ? { updateAvailable: response.updateAvailable ?? null }
+      : {}),
+    ...(Object.hasOwn(response, "installKind")
+      ? { updateInstallKind: response.installKind ?? null }
       : {}),
     ...(updateSchedule !== undefined
       ? {

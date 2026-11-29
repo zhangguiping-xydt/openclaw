@@ -1518,6 +1518,10 @@ const enSettings = {
       updateNowDescription: "Install the available update and restart the Gateway.",
       noKnownUpdateDescription:
         "Run the Gateway updater and restart. The current version may be reinstalled.",
+      containerManagedDescription:
+        "This Gateway runs in a container image. Pull or build the target image, then redeploy it with the same state/config mounts.",
+      containerManagedTooltip:
+        "In-place updates are unavailable for container deployments. Redeploy the container image instead.",
       latestAttempt: "Latest update attempt",
       attemptedAt: "Attempted",
       beforeUpdate: "Before update",

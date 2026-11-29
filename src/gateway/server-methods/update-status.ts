@@ -204,6 +204,9 @@ export const updateStatusHandlers: GatewayRequestHandlers = {
     const result: UpdateHoldResult = {
       ok,
       ...(schedule ? { schedule } : {}),
+      ...(lifecycle.installStatus?.status.installKind
+        ? { installKind: lifecycle.installStatus.status.installKind }
+        : {}),
     };
     respond(true, result);
   },

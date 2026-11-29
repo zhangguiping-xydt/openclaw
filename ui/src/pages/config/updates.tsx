@@ -417,8 +417,12 @@ function GatewayUpdates(props: UpdatesViewProps) {
       props.update.updateSchedule?.install?.git?.status !== "behind" &&
       props.update.updateSchedule?.install?.git?.status !== "diverged",
     );
+  const isContainerManaged = () => props.update.updateInstallKind === "immutable";
+
   const updateButtonTitle = () =>
-    props.update.updateStatusRefreshing && !props.updateBusy
+    isContainerManaged()
+      ? t("updates.page.containerManagedTooltip")
+      : props.update.updateStatusRefreshing && !props.updateBusy
       ? t("updates.page.checking")
       : !props.canAdmin
         ? t("updates.adminRequiredTooltip")
@@ -626,7 +630,9 @@ function GatewayUpdates(props: UpdatesViewProps) {
         <SettingsRow
           title={t("updates.page.updateNow")}
           description={t(
-            formatUpdateTargetLabel(props.update.updateSchedule, props.update.updateAvailable)
+            isContainerManaged()
+              ? "updates.page.containerManagedDescription"
+              : formatUpdateTargetLabel(props.update.updateSchedule, props.update.updateAvailable)
               ? "updates.page.updateNowDescription"
               : "updates.page.noKnownUpdateDescription",
           )}
@@ -636,6 +642,7 @@ function GatewayUpdates(props: UpdatesViewProps) {
               class="btn"
               title={updateButtonTitle()}
               disabled={
+                isContainerManaged() ||
                 confirming() ||
                 props.updateBusy ||
                 props.update.updateStatusRefreshing ||
