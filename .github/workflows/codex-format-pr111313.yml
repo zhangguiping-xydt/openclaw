@@ -1,5 +1,6 @@
 name: PR 207236 focused proof
 on:
+  workflow_dispatch:
   push:
     branches: [proof/pr-207236-repair-20261129]
 permissions:
