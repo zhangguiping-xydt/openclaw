@@ -1454,6 +1454,8 @@ const enSettings = {
       checksDisabledAutomaticHint: "Turn on Check for updates to resume automatic updates.",
       statusTitle: "Update status",
       hostManaged: "Updates are managed by the app or host that runs this Gateway.",
+      containerManaged:
+        "Updates are managed by the container image. Pull or build the target image, then redeploy it with the same state/config mounts.",
       scheduleStatus: "Status",
       activePhase: "Updating · {phase}",
       currentStep: "Current step",

@@ -135,3 +135,87 @@ it.each(["loading", "open"] as const)(
     }
   },
 );
+
+it("shows container image redeploy guidance for container-image host-managed installs while keeping generic copy for other owners", async () => {
+  const statusResponse = {
+    sentinel: null,
+    updateAvailable: null,
+    effectiveChannel: "stable" as const,
+    installOwner: "container-image" as const,
+  };
+  const harness = updateRunHarness(async (method) =>
+    method === "update.status" ? statusResponse : {},
+  );
+  harness.update({
+    hello: {
+      ...harness.gateway.snapshot.hello!,
+      server: { version: "2026.11.3" },
+      // Official host-owned container images omit update.run from advertised methods.
+      features: { methods: ["update.status"] },
+    },
+  });
+  const overlays = createApplicationOverlays(harness.gateway);
+  const context = {
+    gateway: harness.gateway,
+    overlays,
+    config: { current: { serverVersion: "2026.11.3" }, subscribe: () => () => undefined },
+    nativeDeviceSettings: null,
+  } as unknown as ApplicationContext;
+  const mounted = mountSolid(() =>
+    createComponent(UpdatesPage, {
+      ...createUpdatesViewProps({ configObject: {}, canUpdate: false }),
+      context,
+      onCheckStatus: () => overlays.refreshUpdateStatus(),
+    }),
+  );
+  try {
+    await overlays.refreshUpdateStatus();
+    flush();
+    expect(mounted.queryByRole("button", { name: "Update Gateway…" })).toBeNull();
+    expect(mounted.container.textContent).toContain(
+      "Updates are managed by the container image. Pull or build the target image, then redeploy it with the same state/config mounts.",
+    );
+  } finally {
+    mounted.unmount();
+    overlays.dispose();
+  }
+
+  const macHarness = updateRunHarness(async (method) =>
+    method === "update.status"
+      ? { sentinel: null, updateAvailable: null, effectiveChannel: "stable", installOwner: "macos-app" }
+      : {},
+  );
+  macHarness.update({
+    hello: {
+      ...macHarness.gateway.snapshot.hello!,
+      server: { version: "2026.11.3" },
+      features: { methods: ["update.status"] },
+    },
+  });
+  const macOverlays = createApplicationOverlays(macHarness.gateway);
+  const macContext = {
+    gateway: macHarness.gateway,
+    overlays: macOverlays,
+    config: { current: { serverVersion: "2026.11.3" }, subscribe: () => () => undefined },
+    nativeDeviceSettings: null,
+  } as unknown as ApplicationContext;
+  const macMounted = mountSolid(() =>
+    createComponent(UpdatesPage, {
+      ...createUpdatesViewProps({ configObject: {}, canUpdate: false }),
+      context: macContext,
+      onCheckStatus: () => macOverlays.refreshUpdateStatus(),
+    }),
+  );
+  try {
+    await macOverlays.refreshUpdateStatus();
+    flush();
+    expect(macMounted.queryByRole("button", { name: "Update Gateway…" })).toBeNull();
+    expect(macMounted.container.textContent).toContain(
+      "Updates are managed by the app or host that runs this Gateway.",
+    );
+    expect(macMounted.container.textContent).not.toContain("container image");
+  } finally {
+    macMounted.unmount();
+    macOverlays.dispose();
+  }
+});

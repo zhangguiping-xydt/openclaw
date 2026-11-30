@@ -9,6 +9,8 @@ import {
 } from "../../../packages/gateway-protocol/src/index.js";
 import { areDiagnosticsEnabledForProcess } from "../../infra/diagnostic-events.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import { readInstallOwner } from "../../infra/install-owner.js";
+import { resolveOpenClawPackageRootSync } from "../../infra/openclaw-root.js";
 import {
   OcmUpdateCapabilitiesUnsupportedError,
   resolveOcmUpdateManager,
@@ -148,6 +150,10 @@ export const updateStatusHandlers: GatewayRequestHandlers = {
           : undefined
         : getUpdateSchedule();
       mark("response");
+      const installOwner =
+        lifecycle.installStatus?.status.installOwner?.owner ??
+        (await readInstallOwner(resolveOpenClawPackageRootSync({ moduleUrl: import.meta.url })))
+          ?.owner;
       const result: UpdateStatusResult = {
         sentinel,
         ...(activeRun ? { activeRun: toPublicUpdateRun(activeRun) } : {}),
@@ -155,6 +161,7 @@ export const updateStatusHandlers: GatewayRequestHandlers = {
         updateAvailable: getUpdateAvailable(),
         ...(effectiveChannel ? { effectiveChannel } : {}),
         ...(schedule ? { schedule } : {}),
+        ...(installOwner ? { installOwner } : {}),
       };
       respond(true, result);
     } finally {

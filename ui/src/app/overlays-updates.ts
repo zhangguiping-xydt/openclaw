@@ -59,6 +59,7 @@ export function createApplicationUpdateOverlays(
   let snapshot: ApplicationUpdateOverlaySnapshot = {
     updateAvailable: null,
     updateSchedule: null,
+    updateInstallOwner: null,
     heldUpdateCampaignId: null,
     updateRunning: false,
     updateStatusRefreshing: false,
@@ -429,6 +430,7 @@ export function createApplicationUpdateOverlays(
         updateStatusCheckBanner: null,
         recordedUpdateAttempt: null,
         heldUpdateCampaignId: null,
+        updateInstallOwner: null,
       };
     }
     updateGatewayScope = nextScope;
@@ -462,6 +464,7 @@ export function createApplicationUpdateOverlays(
         ...snapshot,
         updateAvailable: null,
         updateSchedule: null,
+        updateInstallOwner: null,
         updateStatusRefreshing: false,
         updateCampaignStatusHydrated: true,
       };

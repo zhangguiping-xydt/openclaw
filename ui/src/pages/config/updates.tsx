@@ -356,7 +356,11 @@ function GatewayUpdates(props: UpdatesViewProps) {
               info
               title={t("updates.page.automaticUpdates")}
               description={t(
-                props.connected ? "updates.page.hostManaged" : "updates.dialog.reconnecting",
+                props.connected
+                  ? props.update.updateInstallOwner === "container-image"
+                    ? "updates.page.containerManaged"
+                    : "updates.page.hostManaged"
+                  : "updates.dialog.reconnecting",
               )}
             />
           }

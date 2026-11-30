@@ -51,6 +51,7 @@ export function createUpdatesViewProps(overrides: UpdatesViewOverrides = {}): Up
         install: { kind: "package" },
         target: { kind: "package", version: "2026.8.2" },
       },
+      updateInstallOwner: null,
       heldUpdateCampaignId: null,
       updateAvailable: {
         currentVersion: "2026.8.1",

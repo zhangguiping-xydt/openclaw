@@ -546,3 +546,33 @@ it("watches a valid active update when newer terminal history is malformed", asy
     );
   });
 });
+
+it("projects container-image installOwner in update.status without breaking update.hold", async () => {
+  lifecycle.installStatus = {
+    root: "/app",
+    installReceipt: null,
+    status: {
+      root: "/app",
+      installKind: "host",
+      installOwner: {
+        schemaVersion: 1,
+        owner: "container-image",
+        displayName: "OpenClaw container image",
+        updateHint: "Pull or build the target image, then redeploy it.",
+      },
+      packageManager: "unknown",
+    },
+  };
+  await expectStatus({ installOwner: "container-image" });
+
+  const holdRespond = vi.fn<RespondFn>();
+  await updateStatusHandlers["update.hold"]?.({
+    params: {},
+    respond: holdRespond,
+    context: { logGateway } as unknown as GatewayRequestContext,
+    client: null,
+    req: { type: "req", id: "hold-1", method: "update.hold", params: {} },
+    isWebchatConnect: () => false,
+  });
+  expect(holdRespond).toHaveBeenCalledExactlyOnceWith(true, { ok: false });
+});

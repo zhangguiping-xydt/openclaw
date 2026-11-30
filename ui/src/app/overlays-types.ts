@@ -16,9 +16,16 @@ export type UpdateFailureReportNotice = {
   result: SubmittedUpdateReport | { message: string; status: "error" };
 };
 
+export type UpdateInstallOwnerKind =
+  | "macos-app"
+  | "desktop-app"
+  | "container-image"
+  | "immutable-deployer";
+
 export type ApplicationUpdateOverlaySnapshot = {
   updateAvailable: UpdateAvailable | null;
   updateSchedule: UpdateScheduleState | null;
+  updateInstallOwner: UpdateInstallOwnerKind | null;
   heldUpdateCampaignId: string | null;
   updateRunning: boolean;
   updateStatusRefreshing: boolean;
