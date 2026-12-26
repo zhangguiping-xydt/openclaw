@@ -36,6 +36,7 @@ function readingPosition(offset: number, presented = () => true) {
   viewport.scrollTop = offset;
   const queued: (() => void)[] = [];
   const elements = new Map<string, HTMLElement>();
+  const textElements = new Map<string, HTMLElement>();
   const rowIndexes = new Map(rows.map((_, index) => [String(index), index]));
   const position = new TranscriptReadingPosition({
     virtualizer,
@@ -45,7 +46,7 @@ function readingPosition(offset: number, presented = () => true) {
       columnElement: column,
       queueAfterCommit: (effect) => presented() && queued.push(effect),
     },
-    messageElements: { elements, workingIndicators: new Set() },
+    messageElements: { elements, textElements, workingIndicators: new Set() },
     initialRange: {
       pending: false,
       rowIndexes,
@@ -58,7 +59,17 @@ function readingPosition(offset: number, presented = () => true) {
   });
   position.capture();
   const distanceFromEnd = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
-  return { viewport, rows, position, virtualizer, rowIndexes, queued, elements, distanceFromEnd };
+  return {
+    viewport,
+    rows,
+    position,
+    virtualizer,
+    rowIndexes,
+    queued,
+    elements,
+    textElements,
+    distanceFromEnd,
+  };
 }
 
 it("queues reconciliation again after a hidden pane dropped the last request", () => {
@@ -465,4 +476,743 @@ it("renders around the remapped message when a prepend absorbs the tall top row"
   const rendered = position.extractRange(range, rowIndexes);
   expect(rendered).toContain(50);
   expect(rendered[0]).toBe(49);
+});
+
+it("keeps the answer text line still across stream-working to final msg handoff in a multi-bubble run", () => {
+  const { viewport, rows, position, rowIndexes, elements, textElements } = readingPosition(0);
+  const runRow = rows[4]!;
+  runRow.style.height = "auto";
+  runRow.dataset.virtualRowKey = "agent-run:turn-1";
+  position["host"].virtualizer.elementsCache.set("agent-run:turn-1", runRow);
+  rowIndexes.set("agent-run:turn-1", 4);
+
+  const earlierBubble = runRow.appendChild(document.createElement("div"));
+  earlierBubble.dataset.messageId = "msg:id:step-1";
+  earlierBubble.innerHTML =
+    '<div class="chat-text"><p style="margin:0;height:60px">Earlier commentary step</p></div>';
+  elements.set("msg:id:step-1", earlierBubble);
+  textElements.set("msg:id:step-1", earlierBubble.firstElementChild as HTMLElement);
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "180px";
+  activity.textContent = "Expanded tool activity";
+
+  const streamBubble = runRow.appendChild(document.createElement("div"));
+  streamBubble.dataset.messageId = 'stream-working:["agent:main:main","run-1"]';
+  streamBubble.dataset.messageText =
+    "Final answer opening paragraph\nFinal answer second paragraph";
+  const streamReasoning = streamBubble.appendChild(document.createElement("div"));
+  streamReasoning.className = "chat-reasoning";
+  streamReasoning.style.height = "100px";
+  const streamText = streamBubble.appendChild(document.createElement("div"));
+  streamText.className = "chat-text";
+  const p1 = streamText.appendChild(document.createElement("p"));
+  p1.style.cssText = "margin:0;height:140px";
+  p1.textContent = "Final answer opening paragraph";
+  const p2 = streamText.appendChild(document.createElement("p"));
+  p2.style.cssText = "margin:0;height:200px";
+  p2.textContent = "Final answer second paragraph";
+  elements.set(streamBubble.dataset.messageId, streamBubble);
+  textElements.set(streamBubble.dataset.messageId, streamText);
+
+  const edge = viewport.getBoundingClientRect().top;
+  viewport.scrollTop = Math.round(p2.getBoundingClientRect().top - edge - 100);
+  position.capture();
+  const beforeTop = p2.getBoundingClientRect().top;
+
+  // Finalize: activity collapses (180 -> 20px), stream-working unmounts,
+  // and both a newly committed commentary bubble and the matching final bubble mount.
+  activity.style.height = "20px";
+  streamBubble.remove();
+  elements.delete('stream-working:["agent:main:main","run-1"]');
+  textElements.delete('stream-working:["agent:main:main","run-1"]');
+
+  const newCommentary = runRow.appendChild(document.createElement("div"));
+  newCommentary.dataset.messageId = "msg:id:step-2";
+  newCommentary.dataset.messageText = "Tool verification note";
+  newCommentary.innerHTML =
+    '<div class="chat-text"><p style="margin:0;height:40px">Tool verification note</p></div>';
+  elements.set("msg:id:step-2", newCommentary);
+  textElements.set("msg:id:step-2", newCommentary.firstElementChild as HTMLElement);
+
+  const finalBubble = runRow.appendChild(document.createElement("div"));
+  finalBubble.dataset.messageId = "msg:id:final-answer";
+  finalBubble.dataset.messageText =
+    "Final answer opening paragraph\nFinal answer second paragraph\nConclusion";
+  const finalReasoning = finalBubble.appendChild(document.createElement("div"));
+  finalReasoning.className = "chat-reasoning";
+  finalReasoning.style.height = "20px";
+  const finalText = finalBubble.appendChild(document.createElement("div"));
+  finalText.className = "chat-text";
+  const fp1 = finalText.appendChild(document.createElement("p"));
+  fp1.style.cssText = "margin:0;height:140px";
+  fp1.textContent = "Final answer opening paragraph";
+  const fp2 = finalText.appendChild(document.createElement("p"));
+  fp2.style.cssText = "margin:0;height:200px";
+  fp2.textContent = "Final answer second paragraph";
+  elements.set("msg:id:final-answer", finalBubble);
+  textElements.set("msg:id:final-answer", finalText);
+
+  position.reconcile();
+  expect(fp2.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+});
+
+it("resolves two newly added bubbles with overlapping opening text unambiguously and falls back when ambiguous", () => {
+  const { viewport, rows, position, rowIndexes, elements, textElements } = readingPosition(0);
+  const runRow = rows[4]!;
+  runRow.style.height = "auto";
+  runRow.dataset.virtualRowKey = "agent-run:overlap";
+  position["host"].virtualizer.elementsCache.set("agent-run:overlap", runRow);
+  rowIndexes.set("agent-run:overlap", 4);
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "160px";
+
+  const streamBubble = runRow.appendChild(document.createElement("div"));
+  streamBubble.dataset.messageId = 'stream-working:["agent:main:main","run-overlap"]';
+  streamBubble.dataset.messageText = "Here are the results for step one.";
+  const streamText = streamBubble.appendChild(document.createElement("div"));
+  streamText.className = "chat-text";
+  const streamP = streamText.appendChild(document.createElement("p"));
+  streamP.style.cssText = "margin:0;height:140px";
+  streamP.textContent = "Here are the results for step one.";
+  elements.set(streamBubble.dataset.messageId, streamBubble);
+  textElements.set(streamBubble.dataset.messageId, streamText);
+
+  const edge = viewport.getBoundingClientRect().top;
+  viewport.scrollTop = Math.round(streamP.getBoundingClientRect().top - edge - 80);
+  position.capture();
+  const beforeTop = streamP.getBoundingClientRect().top;
+
+  activity.style.height = "20px";
+  streamBubble.remove();
+  elements.delete('stream-working:["agent:main:main","run-overlap"]');
+  textElements.delete('stream-working:["agent:main:main","run-overlap"]');
+
+  // First new saved bubble is the true match; second shares the opening "Here are the results".
+  const firstSaved = runRow.appendChild(document.createElement("div"));
+  firstSaved.dataset.messageId = "msg:id:first-saved";
+  firstSaved.dataset.messageText = "Here are the results for step one. All checks passed.";
+  const firstText = firstSaved.appendChild(document.createElement("div"));
+  firstText.className = "chat-text";
+  const firstP = firstText.appendChild(document.createElement("p"));
+  firstP.style.cssText = "margin:0;height:140px";
+  firstP.textContent = "Here are the results for step one. All checks passed.";
+  elements.set("msg:id:first-saved", firstSaved);
+  textElements.set("msg:id:first-saved", firstText);
+
+  const secondSaved = runRow.appendChild(document.createElement("div"));
+  secondSaved.dataset.messageId = "msg:id:second-saved";
+  secondSaved.dataset.messageText = "Here are the results for step two.";
+  const secondText = secondSaved.appendChild(document.createElement("div"));
+  secondText.className = "chat-text";
+  const secondP = secondText.appendChild(document.createElement("p"));
+  secondP.style.cssText = "margin:0;height:140px";
+  secondP.textContent = "Here are the results for step two.";
+  elements.set("msg:id:second-saved", secondSaved);
+  textElements.set("msg:id:second-saved", secondText);
+
+  position.reconcile();
+  expect(firstP.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+
+  // Ambiguous case: retired live bubble only had "Here are the results", which matches both new saved bubbles.
+  firstSaved.remove();
+  secondSaved.remove();
+  elements.clear();
+  textElements.clear();
+  activity.style.height = "160px";
+
+  const ambigStream = runRow.appendChild(document.createElement("div"));
+  ambigStream.dataset.messageId = 'stream-working:["agent:main:main","run-ambig"]';
+  ambigStream.dataset.messageText = "Here are the results";
+  const ambigText = ambigStream.appendChild(document.createElement("div"));
+  ambigText.className = "chat-text";
+  const ambigP = ambigText.appendChild(document.createElement("p"));
+  ambigP.style.cssText = "margin:0;height:140px";
+  ambigP.textContent = "Here are the results";
+  elements.set(ambigStream.dataset.messageId, ambigStream);
+  textElements.set(ambigStream.dataset.messageId, ambigText);
+
+  viewport.scrollTop = Math.round(ambigP.getBoundingClientRect().top - edge - 80);
+  position.capture();
+  const scrollBeforeAmbig = viewport.scrollTop;
+
+  // Change activity height so ambigOne.top shifts -120 px relative to row.top:
+  // selecting ambigOne would move scrollTop by -120 px, whereas the row positional fallback keeps scrollBeforeAmbig.
+  activity.style.height = "40px";
+  ambigStream.remove();
+  elements.delete('stream-working:["agent:main:main","run-ambig"]');
+  textElements.delete('stream-working:["agent:main:main","run-ambig"]');
+
+  const ambigOne = runRow.appendChild(document.createElement("div"));
+  ambigOne.dataset.messageId = "msg:id:ambig-1";
+  ambigOne.dataset.messageText = "Here are the results for alpha.";
+  ambigOne.innerHTML =
+    '<div class="chat-text"><p style="margin:0;height:140px">Here are the results for alpha.</p></div>';
+  elements.set("msg:id:ambig-1", ambigOne);
+  textElements.set("msg:id:ambig-1", ambigOne.firstElementChild as HTMLElement);
+
+  const ambigTwo = runRow.appendChild(document.createElement("div"));
+  ambigTwo.dataset.messageId = "msg:id:ambig-2";
+  ambigTwo.dataset.messageText = "Here are the results for beta.";
+  ambigTwo.innerHTML =
+    '<div class="chat-text"><p style="margin:0;height:140px">Here are the results for beta.</p></div>';
+  elements.set("msg:id:ambig-2", ambigTwo);
+  textElements.set("msg:id:ambig-2", ambigTwo.firstElementChild as HTMLElement);
+
+  position.reconcile();
+  // Kept positional fallback (row.top + rowOffset) rather than jumping to ambigOne (-120 px) or ambigTwo.
+  expect(viewport.scrollTop).toBe(scrollBeforeAmbig);
+});
+
+it("anchors the later text range when a single saved reply combines earlier and anchored live segments while activity collapses and reflows", () => {
+  const { viewport, rows, position, rowIndexes, elements, textElements } = readingPosition(0);
+  const runRow = rows[4]!;
+  runRow.style.height = "auto";
+  runRow.dataset.virtualRowKey = "agent-run:combined";
+  position["host"].virtualizer.elementsCache.set("agent-run:combined", runRow);
+  rowIndexes.set("agent-run:combined", 4);
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "160px";
+
+  const segA = runRow.appendChild(document.createElement("div"));
+  segA.dataset.messageId = "stream-seg:agent:main:main:0";
+  segA.innerHTML =
+    '<div class="chat-text"><p style="margin:0;height:60px">First live segment A</p></div>';
+  elements.set(segA.dataset.messageId, segA);
+  textElements.set(segA.dataset.messageId, segA.firstElementChild as HTMLElement);
+
+  const segB = runRow.appendChild(document.createElement("div"));
+  segB.dataset.messageId = 'stream-working:["agent:main:main","run-combined"]';
+  const segBText = segB.appendChild(document.createElement("div"));
+  segBText.className = "chat-text";
+  const segB1 = segBText.appendChild(document.createElement("p"));
+  segB1.style.cssText = "margin:0;height:60px";
+  segB1.textContent = "Opening paragraph of B.";
+  const segB2 = segBText.appendChild(document.createElement("p"));
+  segB2.style.cssText = "margin:0;height:180px";
+  segB2.innerHTML = "<strong>Build passed</strong> — Second paragraph of B.";
+  elements.set(segB.dataset.messageId, segB);
+  textElements.set(segB.dataset.messageId, segBText);
+
+  const edge = viewport.getBoundingClientRect().top;
+  viewport.scrollTop = Math.round(segB2.getBoundingClientRect().top - edge - 80);
+  position.capture();
+  const beforeB2Top = segB2.getBoundingClientRect().top;
+
+  // Collapse activity (-140 px), merge A + B1 into a taller wrapping paragraph (+36 px reflow),
+  // and keep B2 as the second paragraph in the combined saved bubble.
+  activity.style.height = "20px";
+  segA.remove();
+  segB.remove();
+  elements.clear();
+  textElements.clear();
+
+  const combined = runRow.appendChild(document.createElement("div"));
+  combined.dataset.messageId = "msg:id:combined";
+  const combinedText = combined.appendChild(document.createElement("div"));
+  combinedText.className = "chat-text";
+  const combinedAB1 = combinedText.appendChild(document.createElement("p"));
+  combinedAB1.style.cssText = "margin:0;height:156px";
+  combinedAB1.textContent = "First live segment A Opening paragraph of B.";
+  const combinedB2 = combinedText.appendChild(document.createElement("p"));
+  combinedB2.style.cssText = "margin:0;height:180px";
+  combinedB2.innerHTML = "<strong>Build passed</strong> — Second paragraph of B.";
+  elements.set("msg:id:combined", combined);
+  textElements.set("msg:id:combined", combinedText);
+
+  position.reconcile();
+  // Anchored B2 paragraph must stay at the exact same viewport top despite -140 px collapse and +36 px reflow.
+  expect(combinedB2.getBoundingClientRect().top).toBeCloseTo(beforeB2Top, 0);
+});
+
+it("does not scan reply text nodes during live-follow capture", () => {
+  const { viewport, rows, position, rowIndexes, elements, textElements } = readingPosition(0);
+  const runRow = rows[4]!;
+  runRow.style.height = "auto";
+  runRow.dataset.virtualRowKey = "agent-run:follow-no-scan";
+  position["host"].virtualizer.elementsCache.set("agent-run:follow-no-scan", runRow);
+  rowIndexes.set("agent-run:follow-no-scan", 4);
+
+  const streamBubble = runRow.appendChild(document.createElement("div"));
+  streamBubble.dataset.messageId = 'stream-working:["agent:main:main","run-follow"]';
+  const streamText = streamBubble.appendChild(document.createElement("div"));
+  streamText.className = "chat-text";
+  const paragraph = streamText.appendChild(document.createElement("p"));
+  paragraph.style.cssText = "margin:0;height:200px";
+  paragraph.textContent = "Growing streamed reply paragraph";
+  elements.set(streamBubble.dataset.messageId, streamBubble);
+  textElements.set(streamBubble.dataset.messageId, streamText);
+
+  const walkerCalls = vi.spyOn(document, "createTreeWalker");
+  const nodeValueReads = vi.spyOn(Node.prototype, "nodeValue", "get");
+  Object.defineProperty(position["host"], "followsEnd", { configurable: true, value: true });
+  viewport.scrollTop = Math.round(
+    paragraph.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 80,
+  );
+  position.capture();
+  expect(walkerCalls).not.toHaveBeenCalled();
+  expect(nodeValueReads).not.toHaveBeenCalled();
+
+  // In the same fixture, owning the reader scans the anchored live paragraph.
+  Object.defineProperty(position["host"], "followsEnd", { configurable: true, value: false });
+  position.capture();
+  expect(walkerCalls).toHaveBeenCalled();
+  expect(nodeValueReads).toHaveBeenCalled();
+});
+
+it("preserves exact box-top position when line-height creates a large glyph inset", () => {
+  const { viewport, rows, position, rowIndexes, elements, textElements } = readingPosition(0);
+  const runRow = rows[4]!;
+  runRow.style.height = "auto";
+  runRow.dataset.virtualRowKey = "agent-run:line-height";
+  position["host"].virtualizer.elementsCache.set("agent-run:line-height", runRow);
+  rowIndexes.set("agent-run:line-height", 4);
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "140px";
+
+  const streamBubble = runRow.appendChild(document.createElement("div"));
+  streamBubble.dataset.messageId = 'stream-working:["agent:main:main","run-lh"]';
+  const streamText = streamBubble.appendChild(document.createElement("div"));
+  streamText.className = "chat-text";
+  const liveP = streamText.appendChild(document.createElement("p"));
+  liveP.style.cssText = "margin:0;font-size:14px;line-height:48px";
+  liveP.textContent = "Spaced heading line";
+  elements.set(streamBubble.dataset.messageId, streamBubble);
+  textElements.set(streamBubble.dataset.messageId, streamText);
+
+  viewport.scrollTop = Math.round(
+    liveP.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 80,
+  );
+  position.capture();
+  const beforeTop = liveP.getBoundingClientRect().top;
+
+  activity.style.height = "20px";
+  streamBubble.remove();
+  elements.clear();
+  textElements.clear();
+
+  const savedBubble = runRow.appendChild(document.createElement("div"));
+  savedBubble.dataset.messageId = "msg:id:lh-saved";
+  const savedText = savedBubble.appendChild(document.createElement("div"));
+  savedText.className = "chat-text";
+  const savedP = savedText.appendChild(document.createElement("p"));
+  savedP.style.cssText = "margin:0;font-size:14px;line-height:48px";
+  savedP.textContent = "Spaced heading line";
+  elements.set("msg:id:lh-saved", savedBubble);
+  textElements.set("msg:id:lh-saved", savedText);
+
+  position.reconcile();
+  expect(savedP.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+});
+
+it("rejects repeated occurrences across all newly saved bubbles instead of anchoring to commentary", () => {
+  const { viewport, rows, position, rowIndexes, elements, textElements } = readingPosition(0);
+  const runRow = rows[4]!;
+  runRow.style.height = "auto";
+  runRow.dataset.virtualRowKey = "agent-run:repeat-across";
+  position["host"].virtualizer.elementsCache.set("agent-run:repeat-across", runRow);
+  rowIndexes.set("agent-run:repeat-across", 4);
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "160px";
+
+  const streamBubble = runRow.appendChild(document.createElement("div"));
+  streamBubble.dataset.messageId = 'stream-working:["agent:main:main","run-repeat"]';
+  const streamText = streamBubble.appendChild(document.createElement("div"));
+  streamText.className = "chat-text";
+  const liveP = streamText.appendChild(document.createElement("p"));
+  liveP.style.cssText = "margin:0;height:140px";
+  liveP.textContent = "Check passed";
+  elements.set(streamBubble.dataset.messageId, streamBubble);
+  textElements.set(streamBubble.dataset.messageId, streamText);
+
+  viewport.scrollTop = Math.round(
+    liveP.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 80,
+  );
+  position.capture();
+  const scrollBefore = viewport.scrollTop;
+
+  // Shift commentary bubble -120 px higher via activity collapse;
+  // commentary contains "Check passed" once, saved answer contains it twice -> total 3 matches (ambiguous!).
+  activity.style.height = "40px";
+  streamBubble.remove();
+  elements.clear();
+  textElements.clear();
+
+  const commentary = runRow.appendChild(document.createElement("div"));
+  commentary.dataset.messageId = "msg:id:commentary";
+  commentary.innerHTML =
+    '<div class="chat-text"><p style="margin:0;height:60px">Check passed</p></div>';
+  elements.set("msg:id:commentary", commentary);
+  textElements.set("msg:id:commentary", commentary.firstElementChild as HTMLElement);
+
+  const savedAnswer = runRow.appendChild(document.createElement("div"));
+  savedAnswer.dataset.messageId = "msg:id:answer-repeated";
+  savedAnswer.innerHTML =
+    '<div class="chat-text"><p style="margin:0;height:60px">Check passed</p><p style="margin:0;height:60px">Check passed</p></div>';
+  elements.set("msg:id:answer-repeated", savedAnswer);
+  textElements.set("msg:id:answer-repeated", savedAnswer.firstElementChild as HTMLElement);
+
+  position.reconcile();
+  // Must retain positional fallback (scrollBefore) rather than jumping -120 px to commentary.
+  expect(viewport.scrollTop).toBe(scrollBefore);
+});
+
+it("skips ephemeral reasoning bubbles when recording nextKey", () => {
+  const { viewport, rows, position, elements } = readingPosition(0);
+  const runRow = rows[3]!;
+  runRow.style.height = "auto";
+
+  const anchored = runRow.appendChild(document.createElement("div"));
+  anchored.dataset.messageId = "msg:id:anchored";
+  anchored.style.height = "160px";
+  elements.set("msg:id:anchored", anchored);
+
+  const reasoning = runRow.appendChild(document.createElement("div"));
+  reasoning.dataset.messageId = "reasoning:run-1:item-1";
+  reasoning.style.height = "120px";
+  elements.set("reasoning:run-1:item-1", reasoning);
+
+  const stableNext = runRow.appendChild(document.createElement("div"));
+  stableNext.dataset.messageId = "msg:id:stable-next";
+  stableNext.style.height = "160px";
+  elements.set("msg:id:stable-next", stableNext);
+
+  viewport.scrollTop = Math.round(
+    anchored.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+  );
+  position.capture();
+  const beforeNextTop = stableNext.getBoundingClientRect().top;
+
+  // Both the anchored bubble and the ephemeral reasoning bubble retire;
+  // row grows above stableNext.
+  anchored.remove();
+  elements.delete("msg:id:anchored");
+  reasoning.remove();
+  elements.delete("reasoning:run-1:item-1");
+  rows[0]!.style.height = "300px";
+
+  position.reconcile();
+  expect(stableNext.getBoundingClientRect().top).toBeCloseTo(beforeNextTop, 0);
+});
+
+it("keeps a remapped saved paragraph steady when a late diagram grows above it inside the saved bubble", () => {
+  const { position, viewport, rows, elements, textElements } = readingPosition(0);
+  const runRow = rows[1]!;
+  runRow.style.height = "auto";
+  runRow.textContent = "";
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "140px";
+
+  const liveBubble = runRow.appendChild(document.createElement("div"));
+  liveBubble.dataset.messageId = "stream-working:run-late:item-1";
+  const liveText = liveBubble.appendChild(document.createElement("div"));
+  liveText.className = "chat-text";
+  const liveLead = liveText.appendChild(document.createElement("p"));
+  liveLead.style.margin = "0";
+  liveLead.style.height = "90px";
+  liveLead.textContent = "Diagram summary lead paragraph.";
+  const liveTarget = liveText.appendChild(document.createElement("p"));
+  liveTarget.style.margin = "0";
+  liveTarget.style.height = "160px";
+  liveTarget.textContent =
+    "Verification steps stay anchored even after Mermaid finishes rendering.";
+  elements.set("stream-working:run-late:item-1", liveBubble);
+  textElements.set("stream-working:run-late:item-1", liveText);
+
+  viewport.scrollTop = Math.round(
+    liveTarget.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+  );
+  position.capture();
+  const beforeTop = liveTarget.getBoundingClientRect().top;
+
+  // Finalization replaces the live bubble with a saved bubble containing a diagram placeholder above the target paragraph.
+  liveBubble.remove();
+  elements.delete("stream-working:run-late:item-1");
+  textElements.delete("stream-working:run-late:item-1");
+  activity.style.height = "20px";
+
+  const savedBubble = runRow.appendChild(document.createElement("div"));
+  savedBubble.dataset.messageId = "msg:id:late-diagram";
+  const savedText = savedBubble.appendChild(document.createElement("div"));
+  savedText.className = "chat-text";
+  const savedDiagram = savedText.appendChild(document.createElement("div"));
+  savedDiagram.className = "markdown-mermaid";
+  savedDiagram.style.height = "40px";
+  const savedTarget = savedText.appendChild(document.createElement("p"));
+  savedTarget.style.margin = "0";
+  savedTarget.style.height = "160px";
+  savedTarget.textContent =
+    "Verification steps stay anchored even after Mermaid finishes rendering.";
+  elements.set("msg:id:late-diagram", savedBubble);
+  textElements.set("msg:id:late-diagram", savedText);
+
+  position.reconcile();
+  expect(savedTarget.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+
+  // Late diagram inside the saved bubble expands by +120px above the remapped paragraph.
+  savedDiagram.style.height = "160px";
+  position.reconcile();
+  expect(savedTarget.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+});
+
+it("ignores hidden text such as an inactive Raw JSON viewport when matching a saved bubble", () => {
+  const { position, viewport, rows, elements, textElements } = readingPosition(0);
+  const runRow = rows[1]!;
+  runRow.style.height = "auto";
+  runRow.textContent = "";
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "160px";
+
+  const liveBubble = runRow.appendChild(document.createElement("div"));
+  liveBubble.dataset.messageId = "stream-working:run-json:item-1";
+  const liveText = liveBubble.appendChild(document.createElement("div"));
+  liveText.className = "chat-text";
+  const liveTree = liveText.appendChild(document.createElement("p"));
+  liveTree.style.margin = "0";
+  liveTree.style.height = "160px";
+  liveTree.textContent = "serviceStatus: healthy";
+  elements.set("stream-working:run-json:item-1", liveBubble);
+  textElements.set("stream-working:run-json:item-1", liveText);
+
+  viewport.scrollTop = Math.round(
+    liveTree.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+  );
+  position.capture();
+  const beforeTop = liveTree.getBoundingClientRect().top;
+
+  // Finalization collapses activity and renders both a visible Tree view and a display:none Raw JSON copy.
+  liveBubble.remove();
+  elements.delete("stream-working:run-json:item-1");
+  textElements.delete("stream-working:run-json:item-1");
+  activity.style.height = "20px";
+
+  const savedBubble = runRow.appendChild(document.createElement("div"));
+  savedBubble.dataset.messageId = "msg:id:json-saved";
+  const savedText = savedBubble.appendChild(document.createElement("div"));
+  savedText.className = "chat-text";
+  const savedTree = savedText.appendChild(document.createElement("div"));
+  savedTree.style.height = "160px";
+  savedTree.textContent = "serviceStatus: healthy";
+  const hiddenRaw = savedText.appendChild(document.createElement("pre"));
+  hiddenRaw.style.display = "none";
+  hiddenRaw.textContent = '{"serviceStatus": "healthy"} serviceStatus: healthy';
+  elements.set("msg:id:json-saved", savedBubble);
+  textElements.set("msg:id:json-saved", savedText);
+
+  position.reconcile();
+  expect(savedTree.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+});
+
+it("ignores lines clipped below a collapsed code preview when matching a saved bubble", () => {
+  const { position, viewport, rows, elements, textElements } = readingPosition(0);
+  const runRow = rows[1]!;
+  runRow.style.height = "auto";
+  runRow.textContent = "";
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "160px";
+
+  const liveBubble = runRow.appendChild(document.createElement("div"));
+  liveBubble.dataset.messageId = "stream-working:run-clip:item-1";
+  const liveText = liveBubble.appendChild(document.createElement("div"));
+  liveText.className = "chat-text";
+  const liveTarget = liveText.appendChild(document.createElement("p"));
+  liveTarget.style.margin = "0";
+  liveTarget.style.height = "140px";
+  liveTarget.textContent = "export const deployTarget = 'production-canary';";
+  elements.set("stream-working:run-clip:item-1", liveBubble);
+  textElements.set("stream-working:run-clip:item-1", liveText);
+
+  viewport.scrollTop = Math.round(
+    liveTarget.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+  );
+  position.capture();
+  const beforeTop = liveTarget.getBoundingClientRect().top;
+
+  // Finalization collapses activity and renders a collapsed code preview whose clipped lines repeat the reading text.
+  liveBubble.remove();
+  elements.delete("stream-working:run-clip:item-1");
+  textElements.delete("stream-working:run-clip:item-1");
+  activity.style.height = "20px";
+
+  const savedBubble = runRow.appendChild(document.createElement("div"));
+  savedBubble.dataset.messageId = "msg:id:clipped-code-saved";
+  const savedText = savedBubble.appendChild(document.createElement("div"));
+  savedText.className = "chat-text";
+  const collapsedCode = savedText.appendChild(document.createElement("div"));
+  collapsedCode.style.cssText = "max-height:80px;overflow:hidden;line-height:20px";
+  for (let i = 1; i <= 8; i++) {
+    const line = collapsedCode.appendChild(document.createElement("div"));
+    line.textContent = `const fillerLine${i} = ${i};`;
+  }
+  const clippedDuplicate = collapsedCode.appendChild(document.createElement("div"));
+  clippedDuplicate.textContent = "export const deployTarget = 'production-canary';";
+
+  const visibleTarget = savedText.appendChild(document.createElement("p"));
+  visibleTarget.style.margin = "0";
+  visibleTarget.style.height = "140px";
+  visibleTarget.textContent = "export const deployTarget = 'production-canary';";
+
+  elements.set("msg:id:clipped-code-saved", savedBubble);
+  textElements.set("msg:id:clipped-code-saved", savedText);
+
+  position.reconcile();
+  expect(visibleTarget.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+});
+
+it("excludes a duplicate phrase straddling the clipping edge of a collapsed code preview", () => {
+  const { position, viewport, rows, elements, textElements } = readingPosition(0);
+  const runRow = rows[1]!;
+  runRow.style.height = "auto";
+  runRow.textContent = "";
+
+  const activity = runRow.appendChild(document.createElement("div"));
+  activity.style.height = "160px";
+
+  const liveBubble = runRow.appendChild(document.createElement("div"));
+  liveBubble.dataset.messageId = "stream-working:run-straddle:item-1";
+  const liveText = liveBubble.appendChild(document.createElement("div"));
+  liveText.className = "chat-text";
+  const liveTarget = liveText.appendChild(document.createElement("p"));
+  liveTarget.style.margin = "0";
+  liveTarget.style.height = "140px";
+  liveTarget.textContent = "alpha edge line beta clipped line";
+  elements.set("stream-working:run-straddle:item-1", liveBubble);
+  textElements.set("stream-working:run-straddle:item-1", liveText);
+
+  viewport.scrollTop = Math.round(
+    liveTarget.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+  );
+  position.capture();
+  const beforeTop = liveTarget.getBoundingClientRect().top;
+
+  // Finalization collapses activity and renders a collapsed code block where the duplicate phrase starts on visible line 7 and finishes on clipped line 8.
+  liveBubble.remove();
+  elements.delete("stream-working:run-straddle:item-1");
+  textElements.delete("stream-working:run-straddle:item-1");
+  activity.style.height = "20px";
+
+  const savedBubble = runRow.appendChild(document.createElement("div"));
+  savedBubble.dataset.messageId = "msg:id:straddle-saved";
+  const savedText = savedBubble.appendChild(document.createElement("div"));
+  savedText.className = "chat-text";
+  const collapsedCode = savedText.appendChild(document.createElement("div"));
+  collapsedCode.style.cssText = "max-height:140px;overflow:hidden;line-height:20px";
+  for (let i = 1; i <= 6; i++) {
+    const line = collapsedCode.appendChild(document.createElement("div"));
+    line.textContent = `const line${i} = ${i};`;
+  }
+  const line7 = collapsedCode.appendChild(document.createElement("div"));
+  line7.textContent = "alpha edge line ";
+  const line8 = collapsedCode.appendChild(document.createElement("div"));
+  line8.textContent = "beta clipped line";
+
+  const visibleTarget = savedText.appendChild(document.createElement("p"));
+  visibleTarget.style.margin = "0";
+  visibleTarget.style.height = "140px";
+  visibleTarget.textContent = "alpha edge line beta clipped line";
+
+  elements.set("msg:id:straddle-saved", savedBubble);
+  textElements.set("msg:id:straddle-saved", savedText);
+
+  position.reconcile();
+  expect(visibleTarget.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+});
+
+it("resolves a retired live anchor when a long completed turn splits the saved answer into an earlier fragment row", () => {
+  const { position, viewport, rows, rowIndexes, elements, textElements } = readingPosition(0);
+  const lastFragmentRow = rows[2]!;
+  lastFragmentRow.style.height = "auto";
+  lastFragmentRow.textContent = "";
+  lastFragmentRow.dataset.virtualRowKey = "agent-run:split-turn";
+  position["host"].virtualizer.elementsCache.set("agent-run:split-turn", lastFragmentRow);
+  rowIndexes.set("agent-run:split-turn", 2);
+
+  const activity = lastFragmentRow.appendChild(document.createElement("div"));
+  activity.style.height = "160px";
+
+  const liveBubble = lastFragmentRow.appendChild(document.createElement("div"));
+  liveBubble.dataset.messageId = "stream-working:split-turn:item-1";
+  const liveText = liveBubble.appendChild(document.createElement("div"));
+  liveText.className = "chat-text";
+  const liveTarget = liveText.appendChild(document.createElement("p"));
+  liveTarget.style.margin = "0";
+  liveTarget.style.height = "140px";
+  liveTarget.textContent = "Earlier fragment saved answer stays anchored after turn split.";
+  elements.set("stream-working:split-turn:item-1", liveBubble);
+  textElements.set("stream-working:split-turn:item-1", liveText);
+
+  viewport.scrollTop = Math.round(
+    liveTarget.getBoundingClientRect().top - viewport.getBoundingClientRect().top,
+  );
+  position.capture();
+  const beforeTop = liveTarget.getBoundingClientRect().top;
+
+  // Finalization splits the turn: earlier fragment gets ":part:group:..." and holds the saved answer while the base key stays on the last fragment.
+  liveBubble.remove();
+  elements.delete("stream-working:split-turn:item-1");
+  textElements.delete("stream-working:split-turn:item-1");
+  activity.style.height = "20px";
+
+  const earlierFragmentRow = rows[1]!;
+  earlierFragmentRow.style.height = "auto";
+  earlierFragmentRow.textContent = "";
+  earlierFragmentRow.dataset.virtualRowKey = "agent-run:split-turn:part:group:msg-1";
+  position["host"].virtualizer.elementsCache.set(
+    "agent-run:split-turn:part:group:msg-1",
+    earlierFragmentRow,
+  );
+  rowIndexes.set("agent-run:split-turn:part:group:msg-1", 1);
+
+  const savedBubble = earlierFragmentRow.appendChild(document.createElement("div"));
+  savedBubble.dataset.messageId = "msg:id:split-saved";
+  const savedText = savedBubble.appendChild(document.createElement("div"));
+  savedText.className = "chat-text";
+  const savedTarget = savedText.appendChild(document.createElement("p"));
+  savedTarget.style.margin = "0";
+  savedTarget.style.height = "140px";
+  savedTarget.textContent = "Earlier fragment saved answer stays anchored after turn split.";
+  elements.set("msg:id:split-saved", savedBubble);
+  textElements.set("msg:id:split-saved", savedText);
+
+  position.reconcile();
+  expect(savedTarget.getBoundingClientRect().top).toBeCloseTo(beforeTop, 0);
+});
+
+it("stops scanning text nodes early during live capture once the bounded prefix is collected", () => {
+  const { viewport, rows, position, rowIndexes, elements, textElements } = readingPosition(0);
+  const runRow = rows[4]!;
+  runRow.style.height = "auto";
+  runRow.dataset.virtualRowKey = "agent-run:bounded-capture";
+  position["host"].virtualizer.elementsCache.set("agent-run:bounded-capture", runRow);
+  rowIndexes.set("agent-run:bounded-capture", 4);
+
+  const streamBubble = runRow.appendChild(document.createElement("div"));
+  streamBubble.dataset.messageId = 'stream-working:["agent:main:main","run-bounded"]';
+  const streamText = streamBubble.appendChild(document.createElement("div"));
+  streamText.className = "chat-text";
+  const hugeParagraph = streamText.appendChild(document.createElement("p"));
+  hugeParagraph.style.cssText = "margin:0;min-height:200px";
+  // 250 spans x 100 chars = 25,000 chars across 250 text nodes
+  for (let i = 0; i < 250; i++) {
+    const span = hugeParagraph.appendChild(document.createElement("span"));
+    span.textContent = `chunk-${String(i).padStart(3, "0")}-${"x".repeat(90)} `;
+  }
+  elements.set(streamBubble.dataset.messageId, streamBubble);
+  textElements.set(streamBubble.dataset.messageId, streamText);
+
+  viewport.scrollTop = Math.round(
+    hugeParagraph.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 40,
+  );
+  const nextNodeCalls = vi.spyOn(TreeWalker.prototype, "nextNode");
+  position.capture();
+  // 240 chars fits in the first 3 spans, so it must stop far short of visiting all 250 text nodes.
+  expect(nextNodeCalls.mock.calls.length).toBeGreaterThan(0);
+  expect(nextNodeCalls.mock.calls.length).toBeLessThan(10);
 });

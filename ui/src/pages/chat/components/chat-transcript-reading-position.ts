@@ -18,6 +18,7 @@ type ReadingPositionHost = {
   readonly renderer: Pick<ChatTranscriptRenderer, "columnElement" | "queueAfterCommit">;
   readonly messageElements: {
     readonly elements: ReadonlyMap<string, HTMLElement>;
+    readonly textElements?: ReadonlyMap<string, HTMLElement>;
     readonly workingIndicators: ReadonlySet<HTMLElement>;
   };
   readonly initialRange: {
@@ -33,12 +34,17 @@ type ReadingPositionHost = {
 
 type Anchor = {
   element: Element | null;
+  elementOffset?: number;
   messageKey: string | null;
   nextKey: string | null;
   rowKey: string | null;
   index: number | undefined;
   firstMessageKey: string | undefined;
   messageOffset: number;
+  textOffset: number | null;
+  targetTextMatch?: string;
+  targetRangeInset: number;
+  knownRowMessageKeys?: ReadonlySet<string>;
   nextOffset: number;
   rowOffset: number;
   awaitingReadingLine?: true;
@@ -49,6 +55,221 @@ type Anchor = {
 
 const LATE_CONTENT =
   "img, picture, video, iframe, canvas, .markdown-mermaid, .chat-tool-card__preview, .chat-html-preview";
+const EPHEMERAL_REASONING_PREFIX = "reasoning:";
+const LIVE_STREAM_KEY_PREFIXES = ["stream-working:", "stream-seg:"] as const;
+const TURN_PART_MARKER = ":part:";
+const MAX_ANCHOR_TEXT_CHARS = 240;
+
+function isLiveStreamMessageKey(key: string | null | undefined): boolean {
+  return Boolean(key && LIVE_STREAM_KEY_PREFIXES.some((prefix) => key.startsWith(prefix)));
+}
+
+function turnKeyForRowKey(rowKey: string): string {
+  const partIndex = rowKey.indexOf(TURN_PART_MARKER);
+  return partIndex >= 0 ? rowKey.slice(0, partIndex) : rowKey;
+}
+
+function isRenderedElement(el: Element | null, cache: Map<Element, boolean>): boolean {
+  if (!el) {
+    return false;
+  }
+  const cached = cache.get(el);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let current: Element | null = el;
+  let visible = false;
+  while (current) {
+    if (current.hasAttribute("hidden")) {
+      visible = false;
+      break;
+    }
+    if (current.getClientRects().length > 0) {
+      visible = getComputedStyle(current).visibility !== "hidden";
+      break;
+    }
+    if (getComputedStyle(current).display !== "contents") {
+      visible = false;
+      break;
+    }
+    current = current.parentElement;
+  }
+  cache.set(el, visible);
+  return visible;
+}
+
+function captureVisibleTextPrefix(
+  root: Element,
+  maxChars: number,
+): { text: string; firstRangeTop: number | null } {
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const visibility = new Map<Element, boolean>();
+  let normalized = "";
+  let inWhitespace = true;
+  let firstNode: Text | null = null;
+  let firstOffset = 0;
+  let lastNode: Text | null = null;
+  let lastOffset = 0;
+  for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+    const textNode = current as Text;
+    if (!isRenderedElement(textNode.parentElement, visibility)) {
+      continue;
+    }
+    const value = textNode.nodeValue ?? "";
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i]!;
+      if (/\s/.test(ch)) {
+        if (!inWhitespace) {
+          normalized += " ";
+          inWhitespace = true;
+        }
+      } else {
+        if (!firstNode) {
+          firstNode = textNode;
+          firstOffset = i;
+        }
+        normalized += ch;
+        lastNode = textNode;
+        lastOffset = i;
+        inWhitespace = false;
+      }
+      if (normalized.length >= maxChars) {
+        break;
+      }
+    }
+    if (normalized.length >= maxChars) {
+      break;
+    }
+  }
+  const text = normalized.trim();
+  if (!text || !firstNode || !lastNode) {
+    return { text: "", firstRangeTop: null };
+  }
+  const range = root.ownerDocument.createRange();
+  range.setStart(firstNode, firstOffset);
+  range.setEnd(lastNode, lastOffset + 1);
+  const rect = range.getBoundingClientRect();
+  return {
+    text,
+    firstRangeTop: rect.height > 0 || rect.width > 0 ? rect.top : null,
+  };
+}
+
+function collectVisibleText(root: Element): {
+  normalized: string;
+  map: Array<{ node: Text; offset: number }>;
+} {
+  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const visibility = new Map<Element, boolean>();
+  let normalized = "";
+  const map: Array<{ node: Text; offset: number }> = [];
+  let inWhitespace = true;
+  for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+    const textNode = current as Text;
+    if (!isRenderedElement(textNode.parentElement, visibility)) {
+      continue;
+    }
+    const value = textNode.nodeValue ?? "";
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i]!;
+      if (/\s/.test(ch)) {
+        if (!inWhitespace) {
+          normalized += " ";
+          map.push({ node: textNode, offset: i });
+          inWhitespace = true;
+        }
+      } else {
+        normalized += ch;
+        map.push({ node: textNode, offset: i });
+        inWhitespace = false;
+      }
+    }
+  }
+  if (normalized.endsWith(" ")) {
+    normalized = normalized.slice(0, -1);
+    map.pop();
+  }
+  return { normalized, map };
+}
+
+function isRangeVisibleInAncestors(
+  range: globalThis.Range,
+  startEl: Element | null,
+  boundary: Element,
+): boolean {
+  const rects = Array.from(range.getClientRects()).filter(
+    (rect) => rect.height > 0 || rect.width > 0,
+  );
+  if (rects.length === 0) {
+    return false;
+  }
+  let current: Element | null = startEl;
+  while (current && current !== boundary) {
+    const style = getComputedStyle(current);
+    const clipY = style.overflowY === "hidden" || style.overflowY === "clip";
+    const clipX = style.overflowX === "hidden" || style.overflowX === "clip";
+    if (clipY || clipX) {
+      const clipRect = current.getBoundingClientRect();
+      for (const rect of rects) {
+        if (clipY && (rect.top < clipRect.top - 0.5 || rect.bottom > clipRect.bottom + 0.5)) {
+          return false;
+        }
+        if (clipX && (rect.left < clipRect.left - 0.5 || rect.right > clipRect.right + 0.5)) {
+          return false;
+        }
+      }
+    }
+    current = current.parentElement;
+  }
+  return true;
+}
+
+function countTextRangeMatches(
+  root: Element,
+  needle: string,
+): { count: number; firstTop: number | null; firstElement: Element | null } {
+  if (!needle) {
+    return { count: 0, firstTop: null, firstElement: null };
+  }
+  const { normalized, map } = collectVisibleText(root);
+  const range = root.ownerDocument.createRange();
+  let count = 0;
+  let firstTop: number | null = null;
+  let firstElement: Element | null = null;
+  let searchFrom = 0;
+  while (searchFrom <= normalized.length - needle.length) {
+    const start = normalized.indexOf(needle, searchFrom);
+    if (start < 0) {
+      break;
+    }
+    searchFrom = start + 1;
+    const startPos = map[start];
+    const endPos = map[start + needle.length - 1];
+    if (!startPos || !endPos) {
+      continue;
+    }
+    range.setStart(startPos.node, startPos.offset);
+    range.setEnd(endPos.node, endPos.offset + 1);
+    if (!isRangeVisibleInAncestors(range, startPos.node.parentElement, root)) {
+      continue;
+    }
+    const rect = range.getBoundingClientRect();
+    count += 1;
+    if (count > 1) {
+      return { count: 2, firstTop: null, firstElement: null };
+    }
+    firstTop = rect.top;
+    const rawEl = startPos.node.parentElement;
+    const blockEl = rawEl?.closest("p, li, pre, blockquote, h1, h2, h3, h4, h5, h6, td, th, div");
+    firstElement =
+      blockEl && blockEl !== root && root.contains(blockEl)
+        ? blockEl
+        : rawEl && rawEl !== root && root.contains(rawEl)
+          ? rawEl
+          : null;
+  }
+  return { count, firstTop, firstElement };
+}
 
 const inFlow = (row: Element | null | undefined): row is HTMLElement =>
   row instanceof HTMLElement && row.isConnected && row.dataset.preparedRow !== "true";
@@ -444,6 +665,8 @@ export class TranscriptReadingPosition {
       index: undefined,
       firstMessageKey: undefined,
       messageOffset: 0,
+      textOffset: null,
+      targetRangeInset: 0,
       nextOffset: 0,
       rowOffset: 0,
       top,
@@ -479,23 +702,63 @@ export class TranscriptReadingPosition {
     const bubble =
       target.closest<HTMLElement>("[data-message-id]") ??
       bubbles.find((candidate) => row.contains(candidate));
+    const bubbleInRow = bubble && row.contains(bubble) ? bubble : undefined;
+    const messageKey = bubbleInRow?.dataset.messageId ?? null;
+    const textElement = bubbleInRow ? this.bubbleTextElement(bubbleInRow) : null;
+    const textOffset =
+      textElement && (textElement === target || textElement.contains(target))
+        ? top - textElement.getBoundingClientRect().top
+        : null;
+    let targetTextMatch: string | undefined;
+    let targetRangeInset = 0;
+    let knownRowMessageKeys: Set<string> | undefined;
+    if (this.ownsReader && isLiveStreamMessageKey(messageKey)) {
+      const prefix = captureVisibleTextPrefix(target, MAX_ANCHOR_TEXT_CHARS);
+      targetTextMatch = prefix.text || undefined;
+      if (targetTextMatch && prefix.firstRangeTop !== null) {
+        targetRangeInset = prefix.firstRangeTop - top;
+      }
+      knownRowMessageKeys = new Set<string>();
+      const baseTurnKey = row.dataset.virtualRowKey
+        ? turnKeyForRowKey(row.dataset.virtualRowKey)
+        : null;
+      for (const candidate of bubbles) {
+        const key = candidate.dataset.messageId;
+        if (!key || key === messageKey) {
+          continue;
+        }
+        const candidateRow = candidate.closest<HTMLElement>(".chat-virtual-row");
+        const candidateRowKey = candidateRow?.dataset.virtualRowKey;
+        if (
+          row.contains(candidate) ||
+          (baseTurnKey && candidateRowKey && turnKeyForRowKey(candidateRowKey) === baseTurnKey)
+        ) {
+          knownRowMessageKeys.add(key);
+        }
+      }
+    }
     const next = bubbles.find(
       (candidate) =>
+        !candidate.dataset.messageId?.startsWith(EPHEMERAL_REASONING_PREFIX) &&
         (target.compareDocumentPosition(candidate) &
           (Node.DOCUMENT_POSITION_FOLLOWING |
             Node.DOCUMENT_POSITION_CONTAINED_BY |
             Node.DOCUMENT_POSITION_CONTAINS)) ===
-        Node.DOCUMENT_POSITION_FOLLOWING,
+          Node.DOCUMENT_POSITION_FOLLOWING,
     );
     return {
       element: target,
-      messageKey: bubble && row.contains(bubble) ? (bubble.dataset.messageId ?? null) : null,
+      messageKey,
       nextKey: next?.dataset.messageId ?? null,
       nextOffset: next ? next.getBoundingClientRect().top - top : 0,
       rowKey: row.dataset.virtualRowKey ?? null,
       index: this.host.initialRange.rowIndexes.get(row.dataset.virtualRowKey ?? ""),
       firstMessageKey: this.host.searchReturn.firstMessageKey,
       messageOffset: bubble ? top - bubble.getBoundingClientRect().top : 0,
+      textOffset,
+      targetTextMatch,
+      targetRangeInset,
+      knownRowMessageKeys,
       rowOffset: top - row.getBoundingClientRect().top,
       top: top - edge,
       logical: this.logicalOffset(element),
@@ -524,18 +787,129 @@ export class TranscriptReadingPosition {
     return undefined;
   }
 
+  private bubbleTextElement(bubble: HTMLElement): HTMLElement | null {
+    const key = bubble.dataset.messageId;
+    const registered = key ? this.host.messageElements.textElements?.get(key) : undefined;
+    return registered && bubble.contains(registered) ? registered : null;
+  }
+
+  private bubbleAnchorTop(bubble: HTMLElement, anchor: Anchor): number {
+    if (anchor.textOffset !== null) {
+      const textElement = this.bubbleTextElement(bubble);
+      if (textElement) {
+        return textElement.getBoundingClientRect().top + anchor.textOffset;
+      }
+    }
+    return bubble.getBoundingClientRect().top + anchor.messageOffset;
+  }
+
+  private resolveRetiredStreamBubble(
+    anchor: Anchor,
+    element: HTMLDivElement,
+  ): { bubble: HTMLElement; rangeTop: number; matchedElement: Element | null } | undefined {
+    const baseTurnKey = anchor.rowKey ? turnKeyForRowKey(anchor.rowKey) : null;
+    if (!baseTurnKey) {
+      return undefined;
+    }
+    const turnRows: HTMLElement[] = [];
+    for (const [key, candidateRow] of this.host.virtualizer.elementsCache) {
+      if (
+        typeof key === "string" &&
+        turnKeyForRowKey(key) === baseTurnKey &&
+        painted(candidateRow) &&
+        element.contains(candidateRow)
+      ) {
+        turnRows.push(candidateRow);
+      }
+    }
+    if (turnRows.length === 0) {
+      return undefined;
+    }
+    const candidates = this.bubbles(element).filter((bubble) => {
+      const key = bubble.dataset.messageId;
+      return (
+        turnRows.some((turnRow) => turnRow.contains(bubble)) &&
+        Boolean(key) &&
+        !key!.startsWith(EPHEMERAL_REASONING_PREFIX) &&
+        !isLiveStreamMessageKey(key)
+      );
+    });
+    const added = anchor.knownRowMessageKeys
+      ? candidates.filter((bubble) => !anchor.knownRowMessageKeys!.has(bubble.dataset.messageId!))
+      : candidates;
+    const expected = anchor.targetTextMatch;
+    if (added.length === 0 || !expected) {
+      return undefined;
+    }
+    let totalMatches = 0;
+    let matched:
+      | { bubble: HTMLElement; rangeTop: number; matchedElement: Element | null }
+      | undefined;
+    for (const bubble of added) {
+      const textElement = this.bubbleTextElement(bubble);
+      if (!textElement) {
+        continue;
+      }
+      const { count, firstTop, firstElement } = countTextRangeMatches(textElement, expected);
+      if (count === 0) {
+        continue;
+      }
+      totalMatches += count;
+      if (totalMatches > 1) {
+        return undefined;
+      }
+      if (firstTop !== null) {
+        matched = { bubble, rangeTop: firstTop, matchedElement: firstElement };
+      }
+    }
+    return totalMatches === 1 ? matched : undefined;
+  }
+
   private resolve(anchor: Anchor, element: HTMLDivElement): number | null {
     const live = anchor.element;
     if (live?.isConnected && element.contains(live) && painted(live.closest(".chat-virtual-row"))) {
-      return live.getBoundingClientRect().top;
+      return live.getBoundingClientRect().top + (anchor.elementOffset ?? 0);
     }
-    for (const [key, offset] of [
-      [anchor.messageKey, anchor.messageOffset],
-      [anchor.nextKey, -anchor.nextOffset],
-    ] as const) {
-      const bubble = key ? this.bubble(element, key) : undefined;
+    if (anchor.messageKey) {
+      const bubble = this.bubble(element, anchor.messageKey);
       if (bubble) {
-        return bubble.getBoundingClientRect().top + offset;
+        return this.bubbleAnchorTop(bubble, anchor);
+      }
+      if (isLiveStreamMessageKey(anchor.messageKey)) {
+        const replacement = this.resolveRetiredStreamBubble(anchor, element);
+        if (replacement) {
+          const { bubble: replacementBubble, rangeTop, matchedElement } = replacement;
+          const resolvedTop = rangeTop - anchor.targetRangeInset;
+          const replacementKey = replacementBubble.dataset.messageId ?? null;
+          const replacementRow = replacementBubble.closest<HTMLElement>(".chat-virtual-row");
+          const replacementRowKey = replacementRow?.dataset.virtualRowKey ?? null;
+          if (replacementRow && replacementRowKey) {
+            anchor.rowKey = replacementRowKey;
+            anchor.index = this.host.initialRange.rowIndexes.get(replacementRowKey);
+            anchor.rowOffset = resolvedTop - replacementRow.getBoundingClientRect().top;
+          }
+          const textElement = this.bubbleTextElement(replacementBubble);
+          if (matchedElement && matchedElement.isConnected && element.contains(matchedElement)) {
+            anchor.element = matchedElement;
+            anchor.elementOffset = resolvedTop - matchedElement.getBoundingClientRect().top;
+          }
+          if (textElement) {
+            anchor.textOffset = resolvedTop - textElement.getBoundingClientRect().top;
+          }
+          if (replacementKey) {
+            anchor.messageKey = replacementKey;
+            anchor.knownRowMessageKeys = undefined;
+            anchor.targetTextMatch = undefined;
+            anchor.targetRangeInset = 0;
+          }
+          return resolvedTop;
+        }
+      }
+    }
+    if (anchor.nextKey) {
+      const nextBubble = this.bubble(element, anchor.nextKey);
+      if (nextBubble) {
+        return nextBubble.getBoundingClientRect().top - anchor.nextOffset;
       }
     }
     const row = anchor.rowKey ? this.host.virtualizer.elementsCache.get(anchor.rowKey) : undefined;
